@@ -79,6 +79,7 @@ from picard import (
     acoustid,
     log,
     mblogin,
+    oauth_redirect,
 )
 from picard.acoustid.manager import AcoustIDManager
 from picard.album import (
@@ -106,8 +107,6 @@ from picard.const.appdirs import (
     sessions_folder,
 )
 from picard.const.sys import (
-    FROZEN_TEMP_PATH,
-    IS_FROZEN,
     IS_HAIKU,
     IS_MACOS,
     IS_WIN,
@@ -122,17 +121,20 @@ from picard.disc import (
 )
 from picard.disc.presentation import set_disc_presentation_sink
 from picard.extension_points.event_hooks import register_file_post_save_processor
+from picard.external_services.metabrainz import metabrainz_oauth_manager
 from picard.file import File
 from picard.formats import DEFAULT_FORMATS
 from picard.formats.registry import FormatRegistry
 from picard.i18n import (
     N_,
+    get_default_localedir,
     gettext as _,
     setup_i18n,
 )
 from picard.i18n.qt import Translators
 from picard.isrcsubmit import ISRCSubmitManager
 from picard.options import init_options
+from picard.plugin3.validator import Interface
 
 
 try:
@@ -240,6 +242,9 @@ class Tagger(WorkspaceHost, QtWidgets.QApplication):
     album_removed = QtCore.pyqtSignal(Album)
     file_loaded = QtCore.pyqtSignal(File)
     _qt_translators_updated = QtCore.pyqtSignal()
+
+    # The interface plugins are loaded for (see picard.plugin3.interfaces)
+    interface = Interface.QT_GUI
 
     __instance: 'Tagger'
 
@@ -430,10 +435,7 @@ class Tagger(WorkspaceHost, QtWidgets.QApplication):
     def _init_gettext(self, config, localedir):
         """Initialize gettext"""
         if not localedir:
-            # Unfortunately we cannot use importlib.resources to access the data
-            # files, as gettext expects a path to a directory for localedir.
-            basedir = FROZEN_TEMP_PATH if IS_FROZEN else os.path.dirname(__file__)
-            localedir = os.path.join(basedir, 'locale')
+            localedir = get_default_localedir()
         setup_i18n(localedir, config.setting['ui_language'], log.debug)
 
     def _init_webservice(self):
@@ -499,7 +501,7 @@ class Tagger(WorkspaceHost, QtWidgets.QApplication):
         self.register_cleanup(self.browser_integration.stop)
         self.browser_integration.listen_port_changed.connect(self.on_listen_port_changed)
         # Receives the redirect of a login when the browser integration does not run.
-        self._mb_login_receiver = mblogin.LoginRedirectReceiver()
+        self._mb_login_receiver = oauth_redirect.LoginRedirectReceiver()
         self.register_cleanup(self._mb_login_receiver.stop)
 
     def _init_readthedocs(self):
@@ -689,29 +691,22 @@ class Tagger(WorkspaceHost, QtWidgets.QApplication):
             f()
 
     def on_listen_port_changed(self, port):
-        self.webservice.oauth_manager.redirect_uri = self._mb_login_redirect_uri()
         self.listen_port_changed.emit(port)
-
-    def _mb_login_redirect_uri(self):
-        if self.browser_integration and self.browser_integration.is_running:
-            return f'http://{BROWSER_INTEGRATION_LOCALHOST}:{self.browser_integration.port}/auth'
-        else:
-            # Without the browser integration, a login is received by
-            # self._mb_login_receiver (see mb_login).
-            return None
 
     def mb_login(self, callback, parent=None):
         # The login itself is in picard.mblogin; here the browser is opened. Its
         # redirect is received by the browser integration if it runs, else by a
         # receiver listening only for the time of the login: MusicBrainz no
         # longer accepts the out-of-band flow, where a code was shown to copy.
-        if not (self.browser_integration and self.browser_integration.is_running):
+        if self.browser_integration and self.browser_integration.is_running:
+            redirect_uri = f'http://{BROWSER_INTEGRATION_LOCALHOST}:{self.browser_integration.port}/auth'
+        else:
             receiver = self._mb_login_receiver
-            if not receiver.start():
+            redirect_uri = receiver.redirect_uri if receiver.start() else None
+            if redirect_uri is None:
                 callback(False, _("No free port to receive the authorization from the browser"))
                 return
-            self.webservice.oauth_manager.redirect_uri = receiver.redirect_uri
-        authorization_url = mblogin.start_login(callback)
+        authorization_url = mblogin.start_login(callback, redirect_uri)
         webbrowser2.open(authorization_url)
 
     def mb_logout(self, callback):
@@ -910,10 +905,9 @@ class Tagger(WorkspaceHost, QtWidgets.QApplication):
     def collection_lookup(self):
         """Lookup the users collections on the MusicBrainz website."""
         lookup = self.get_file_lookup()
-        config = get_config()
         # Result appears asynchronously; acknowledge the action immediately.
         notifier().flash_busy()
-        lookup.collection_lookup(config.persist['oauth_username'])
+        lookup.collection_lookup(metabrainz_oauth_manager().username)
 
     def browser_lookup(self, item):
         """Lookup the object's metadata on the MusicBrainz website."""
@@ -952,7 +946,7 @@ class Tagger(WorkspaceHost, QtWidgets.QApplication):
         disc.read_and_lookup(partial(disc.read, device), on_error=self._disc_read_failed)
 
     def lookup_discid_from_logfile(self):
-        file_chooser = FileDialog(parent=self.window)
+        file_chooser = FileDialog(parent=self.window, history_key='cd_log_file')
         file_chooser.setFileMode(QtWidgets.QFileDialog.FileMode.ExistingFile)
         file_chooser.setNameFilters(
             [

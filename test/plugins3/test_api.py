@@ -28,8 +28,12 @@ from unittest.mock import (
 
 from PyQt6.QtCore import QSettings
 
-from test.picardtestcase import PicardTestCase
+from test.picardtestcase import (
+    PicardTestCase,
+    subtest_cases,
+)
 from test.plugins3.helpers import load_plugin_manifest
+from test.script.helpers import OTHER_CATEGORY
 
 from picard import (
     api_versions,
@@ -45,8 +49,12 @@ from picard.config import (
     TextOption,
     get_config,
 )
+from picard.extension_points import script_functions
+from picard.extension_points.script_functions import DEFAULT_CATEGORY
+from picard.plugin import ExtensionPoint
 from picard.plugin3.api import (
     PluginApi,
+    ScriptExample,
     Version as ApiVersion,
 )
 from picard.version import Version
@@ -202,6 +210,88 @@ class TestPluginApiMethods(PicardTestCase):
         self.tagger.get_plugin_manager.return_value = None
         result = api.get_plugin_version()
         self.assertEqual(result, "Unknown")
+
+
+class TestPluginApiInterface(PicardTestCase):
+    def _create_api(self, tagger):
+        return PluginApi(load_plugin_manifest('example'), tagger, Mock(), Path(''))
+
+    def test_interface_of_the_application(self):
+        self.assertEqual(self._create_api(Mock(interface='headless')).interface, 'headless')
+        self.assertEqual(self._create_api(Mock(interface='qt-gui')).interface, 'qt-gui')
+
+    def test_interface_not_declared(self):
+        self.assertIsNone(self._create_api(Mock()).interface)
+
+
+# The registrations only useful in a GUI. Each one calls the function of the same name.
+_UI_REGISTRATIONS = [
+    'register_album_action',
+    'register_cluster_action',
+    'register_clusterlist_action',
+    'register_track_action',
+    'register_file_action',
+    'register_tools_menu_action',
+    'register_metadata_tag_action',
+    'register_options_page',
+]
+
+
+class TestPluginApiUiRegistrations(PicardTestCase):
+    def _create_api(self, interface):
+        return PluginApi(load_plugin_manifest('example'), Mock(interface=interface), Mock(), Path(''))
+
+    def _register(self, interface, method):
+        api = self._create_api(interface)
+        ui_class = Mock()
+        with patch(f'picard.plugin3.api_impl.{method}') as register:
+            result = getattr(api, method)(ui_class)
+        return result, register, ui_class
+
+    @subtest_cases("method", _UI_REGISTRATIONS)
+    def test_registered_in_gui(self, method):
+        _result, register, ui_class = self._register('qt-gui', method)
+        register.assert_called_once_with(ui_class)
+
+    @subtest_cases("method", _UI_REGISTRATIONS)
+    def test_registered_without_interface(self, method):
+        _result, register, ui_class = self._register(None, method)
+        register.assert_called_once_with(ui_class)
+
+    @subtest_cases("method", _UI_REGISTRATIONS)
+    def test_ignored_in_headless(self, method):
+        result, register, ui_class = self._register('headless', method)
+        register.assert_not_called()
+        self.assertIsNone(result)
+
+    def test_ignored_registration_does_not_touch_the_class(self):
+        api = self._create_api('headless')
+        ui_class = Mock(spec=[])
+        api.register_album_action(ui_class)
+        self.assertFalse(hasattr(ui_class, 'api'))
+
+
+class TestPluginApiQtTranslators(PicardTestCase):
+    """The application object of a non-GUI interface has no Qt translators."""
+
+    def _create_api(self):
+        tagger = Mock(spec=['interface'], interface='headless')
+        api = PluginApi(load_plugin_manifest('example'), tagger, Mock(), Path(''))
+        api._translations = {'en': {'qt.MyDialog.Submit': 'Submit'}}
+        return api
+
+    def test_install(self):
+        api = self._create_api()
+        api._install_qt_translator()
+        self.assertIsNone(api._qt_translator)
+
+    def test_remove(self):
+        self._create_api()._remove_qt_translator()
+
+    def test_reload(self):
+        api = self._create_api()
+        with patch.object(api, '_load_translations'):
+            api.reload_translations()
 
 
 class TestPluginApi(PicardTestCase):
@@ -610,7 +700,70 @@ class TestPluginApi(PicardTestCase):
             api.register_script_function(
                 dummy_func, name='test', eval_args=False, documentation="doc", signature="$test"
             )
-            mock.assert_called_once_with(dummy_func, 'test', False, True, "doc", "$test")
+            mock.assert_called_once_with(
+                dummy_func,
+                'test',
+                False,
+                True,
+                "doc",
+                "$test",
+                examples=(),
+                category=DEFAULT_CATEGORY,
+            )
+
+    def test_register_script_function_examples(self):
+        """Test that the examples of a script function are registered and documented."""
+        api = self._create_api()
+
+        def func_plugin_dash(parser, a, b):
+            return f"{a}-{b}"
+
+        example = ScriptExample("$plugin_dash(a,b)", result="a-b", description="Join two values.")
+        with patch(
+            'picard.extension_points.script_functions.ext_point_script_functions', ExtensionPoint(label='test_script')
+        ):
+            api.register_script_function(func_plugin_dash, name='plugin_dash', documentation="doc", examples=[example])
+            item = dict(script_functions.ext_point_script_functions)['plugin_dash']
+            self.assertEqual((example,), item.examples)
+            self.assertEqual(
+                f'_Category: {DEFAULT_CATEGORY.title}_\n\ndoc\n\nExample:\n\nJoin two values.\n\n    $plugin_dash(a,b)\n    => "a-b"',
+                item.markdown_body(),
+            )
+
+    def test_register_script_function_category(self):
+        """Test the optional category of a script function, and the one of functions without."""
+        api = self._create_api()
+
+        def func_plugin_dash(parser, a, b):
+            return f"{a}-{b}"
+
+        def func_plugin_other(parser):
+            return ""
+
+        with patch(
+            'picard.extension_points.script_functions.ext_point_script_functions', ExtensionPoint(label='test_script')
+        ):
+            api.register_script_function(func_plugin_dash, name='plugin_dash', category=OTHER_CATEGORY)
+            api.register_script_function(func_plugin_other, name='plugin_other')
+            functions = dict(script_functions.ext_point_script_functions)
+            self.assertEqual(OTHER_CATEGORY, functions['plugin_dash'].category)
+            self.assertEqual(DEFAULT_CATEGORY, functions['plugin_other'].category)
+            with self.assertRaises(TypeError):
+                api.register_script_function(func_plugin_dash, name='bad', category=OTHER_CATEGORY.id)
+
+    def test_register_script_function_invalid_example(self):
+        """Test that examples which are not ScriptExample are rejected at registration."""
+        api = self._create_api()
+
+        def func_plugin_dash(parser, a, b):
+            return f"{a}-{b}"
+
+        with patch(
+            'picard.extension_points.script_functions.ext_point_script_functions', ExtensionPoint(label='test_script')
+        ):
+            with self.assertRaises(TypeError):
+                api.register_script_function(func_plugin_dash, examples=[('$plugin_dash(a,b)', 'a-b')])
+            self.assertEqual([], list(script_functions.ext_point_script_functions))
 
     def test_register_actions(self):
         """Test action registration methods."""

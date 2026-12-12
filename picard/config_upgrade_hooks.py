@@ -904,3 +904,62 @@ obsolete_options(
     '3.0.0rc4',
     ('setting', 'rating_steps'),
 )
+
+
+@upgrade_config('3.1.0dev1')
+def migrate_hidden_message_boxes(config):
+    """Store the "do not show again" choices of message boxes in the "hidden_message_boxes" persisted option."""
+    hidden = set(get_option_value(config.persist, 'hidden_message_boxes', ListOption, []))
+    for settings, name, key in (
+        (config.setting, 'show_new_user_dialog', 'new_user'),
+        (config.setting, 'file_save_warning', 'save_warning'),
+        (config.persist, 'show_plugin_install_warning', 'plugin_install_warning'),
+    ):
+        if not get_option_value(settings, name, BoolOption, True):
+            hidden.add(key)
+        remove_option(settings, name)
+    if hidden:
+        write_option(config.persist, 'hidden_message_boxes', sorted(hidden))
+
+
+@upgrade_settings('3.1.0dev1')
+def remove_message_box_settings(settings):
+    """Remove the message box options from profiles, they are not profile-specific anymore."""
+    remove_option(settings, 'show_new_user_dialog')
+    remove_option(settings, 'file_save_warning')
+
+
+@upgrade_config('3.1.0dev2')
+def migrate_current_directory_to_dialog_history(config):
+    """Option "current_directory" was replaced by per-dialog "file_dialog_directories" entries."""
+    path = config.persist.raw_value('current_directory')
+    if not path or not isinstance(path, str):
+        return
+    directories = dict(config.persist['file_dialog_directories'])
+    for history_key in ('add_files', 'add_directory'):
+        directories.setdefault(history_key, path)
+    config.persist['file_dialog_directories'] = directories
+
+
+# Retired in 3.1.0dev2: current_directory is migrated by the hook above (its
+# value is read there before the key is purged).
+obsolete_options(
+    '3.1.0dev2',
+    ('persist', 'current_directory'),
+)
+
+
+@upgrade_config('3.1.0dev3')
+def migrate_quit_confirmation(config):
+    """Store the "do not show again" choice of the quit confirmation in the "hidden_message_boxes" persisted option."""
+    if not get_option_value(config.setting, 'quit_confirmation', BoolOption, True):
+        hidden = set(get_option_value(config.persist, 'hidden_message_boxes', ListOption, []))
+        hidden.add('quit_confirmation')
+        write_option(config.persist, 'hidden_message_boxes', sorted(hidden))
+    remove_option(config.setting, 'quit_confirmation')
+
+
+@upgrade_settings('3.1.0dev3')
+def remove_quit_confirmation_setting(settings):
+    """Remove the quit confirmation option from profiles, it is not profile-specific anymore."""
+    remove_option(settings, 'quit_confirmation')

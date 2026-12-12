@@ -18,6 +18,7 @@
 # along with this program; if not, see <https://www.gnu.org/licenses/>.
 
 
+import importlib
 import os
 import shutil
 import tempfile
@@ -31,10 +32,13 @@ from test.picardtestcase import PicardTestCase
 
 from picard.i18n import (
     N_,
+    get_default_localedir,
     get_locale_bcp47,
     gettext as _,
     gettext_constants,
     gettext_countries,
+    gettext_languages,
+    has_translation,
     ngettext,
     pgettext_attributes,
     setup_i18n,
@@ -48,7 +52,8 @@ from picard.i18n.gettext import (
 )
 
 
-localedir = os.path.join(os.path.dirname(__file__), '..', 'locale')
+# setup.py build_locales writes catalogs to picard/locale/<lang>/LC_MESSAGES/.
+localedir = os.path.join(os.path.dirname(__file__), '..', 'picard', 'locale')
 
 
 class TestI18n(PicardTestCase):
@@ -73,14 +78,25 @@ class TestI18n(PicardTestCase):
         self.assertEqual('Cassette', pgettext_attributes('medium_format', 'Cassette'))
         self.assertEqual('French', gettext_constants('French'))
         self.assertEqual('France', gettext_countries('France'))
+        self.assertEqual('English', gettext_languages('English'))
 
     @unittest.skipUnless(
         os.path.exists(os.path.join(localedir, 'de')),
         'Test requires locales to be built with "python setup.py build_locales"',
     )
     def test_existing_locales(self):
-        locale_de = os.path.join(localedir, 'de', 'LC_MESSAGES', 'picard.mo')
-        self.assertTrue(os.path.exists(locale_de), 'expected file %s' % locale_de)
+        mo_files = (
+            'picard.mo',
+            'picard-attributes.mo',
+            'picard-constants.mo',
+            'picard-countries.mo',
+            'picard-languages.mo',
+        )
+        missing = [f for f in mo_files if not os.path.exists(os.path.join(localedir, 'de', 'LC_MESSAGES', f))]
+        self.assertFalse(
+            missing,
+            'Locales are outdated, missing %s. Run "python setup.py build_locales".' % ', '.join(missing),
+        )
 
         setup_i18n(localedir, 'de')
 
@@ -92,6 +108,7 @@ class TestI18n(PicardTestCase):
         self.assertEqual('Kassette', pgettext_attributes('medium_format', 'Cassette'))
         # self.assertEqual('Französisch', gettext_constants('French'))
         self.assertEqual('Frankreich', gettext_countries('France'))
+        self.assertEqual('Englisch', gettext_languages('English'))
 
     def test_gettext_handles_empty_string(self):
         setup_i18n(localedir, 'fr')
@@ -224,3 +241,28 @@ class GetLocaleBcp47Test(PicardTestCase):
     def test_reads_current_locale(self, getlocale_mock):
         getlocale_mock.return_value = ('fr_FR', 'UTF-8')
         self.assertEqual('fr-FR', get_locale_bcp47())
+
+
+class TranslationFilesTest(PicardTestCase):
+    def test_default_localedir(self):
+        self.assertEqual(os.path.realpath(localedir), os.path.realpath(get_default_localedir()))
+
+    def test_default_localedir_when_frozen(self):
+        # picard.i18n.gettext is the function in the namespace of picard.i18n, get the module
+        gettext_module = importlib.import_module('picard.i18n.gettext')
+        with (
+            patch.object(gettext_module, 'IS_FROZEN', True),
+            patch.object(gettext_module, 'FROZEN_TEMP_PATH', os.path.join('some', 'bundle')),
+        ):
+            self.assertEqual(os.path.join('some', 'bundle', 'locale'), get_default_localedir())
+
+    def test_has_translation(self):
+        tmpdir = self.mktmpdir()
+        catalog_dir = os.path.join(tmpdir, 'fr', 'LC_MESSAGES')
+        os.makedirs(catalog_dir)
+        open(os.path.join(catalog_dir, 'picard.mo'), 'wb').close()
+        self.assertTrue(has_translation(tmpdir, 'fr'))
+        # a regional variant falls back to the language
+        self.assertTrue(has_translation(tmpdir, 'fr_CA'))
+        self.assertFalse(has_translation(tmpdir, 'de'))
+        self.assertFalse(has_translation(tmpdir, 'xx'))

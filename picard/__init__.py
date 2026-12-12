@@ -47,7 +47,7 @@ PICARD_APP_NAME = "Picard"
 PICARD_DISPLAY_NAME = "MusicBrainz Picard"
 PICARD_APP_ID = "org.musicbrainz.Picard"
 PICARD_DESKTOP_NAME = PICARD_APP_ID + ".desktop"
-PICARD_VERSION = Version(3, 0, 5, 'final', 0)
+PICARD_VERSION = Version(3, 1, 0, 'dev', 3)
 COPYRIGHT_YEARS = "2004-2026"
 
 
@@ -64,7 +64,8 @@ if PICARD_BUILD_VERSION_STR:
     PICARD_FANCY_VERSION_STR = f"{PICARD_FANCY_VERSION_STR} ({PICARD_BUILD_VERSION_STR})"
 
 # Keep those ordered
-api_versions = ("3.0",)
+# 3.1: plugin interfaces (MANIFEST.toml "interfaces", PluginApi.interface)
+api_versions = ("3.0", "3.1")
 
 api_versions_tuple = tuple(Version.from_string(v) for v in api_versions)
 

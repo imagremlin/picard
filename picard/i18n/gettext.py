@@ -27,6 +27,8 @@ import os
 from PyQt6.QtCore import QLocale
 
 from picard.const.sys import (
+    FROZEN_TEMP_PATH,
+    IS_FROZEN,
     IS_MACOS,
     IS_WIN,
 )
@@ -39,7 +41,21 @@ _translation = {
     'attributes': _null_translations,
     'constants': _null_translations,
     'countries': _null_translations,
+    'languages': _null_translations,
 }
+
+
+def get_default_localedir() -> str:
+    """Return the directory containing the compiled translations."""
+    # Unfortunately we cannot use importlib.resources to access the data
+    # files, as gettext expects a path to a directory for localedir.
+    basedir = FROZEN_TEMP_PATH if IS_FROZEN else os.path.dirname(os.path.dirname(__file__))
+    return os.path.join(basedir, 'locale')
+
+
+def has_translation(localedir: str, language: str) -> bool:
+    """Return True if a translation of the application exists for `language`."""
+    return module_gettext.find('picard', localedir, languages=[language]) is not None
 
 
 def get_current_locale():
@@ -273,6 +289,7 @@ def setup_gettext(localedir: str | None, ui_language: str | None, logger: Callab
         'attributes': _load_translation('picard-attributes', localedir, language=current_locale),
         'constants': _load_translation('picard-constants', localedir, language=current_locale),
         'countries': _load_translation('picard-countries', localedir, language=current_locale),
+        'languages': _load_translation('picard-languages', localedir, language=current_locale),
     }
     _logger(_translation)
 
@@ -310,6 +327,10 @@ def gettext_attributes(message: str) -> str:
 
 def gettext_countries(message: str) -> str:
     return _translation['countries'].gettext(message)
+
+
+def gettext_languages(message: str) -> str:
+    return _translation['languages'].gettext(message)
 
 
 def gettext_constants(message: str) -> str:

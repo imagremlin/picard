@@ -146,6 +146,37 @@ def enable(api):
 
 ---
 
+### `interface`
+
+*Added in API 3.1*: a plugin using it declares `api = ["3.1"]` in its `MANIFEST.toml`,
+an older Picard does not have it.
+
+The interface Picard is running as: `Interface.QT_GUI` (`'qt-gui'`) in the Qt GUI,
+`Interface.HEADLESS` (`'headless'`) in the shell (the value is `None` only if the application
+does not declare an interface). `Interface` is a string enum importable from
+`picard.plugin3.api`, its members compare equal to the identifiers used in `MANIFEST.toml`.
+It is one of the interfaces a plugin can declare in its `MANIFEST.toml`
+(see the `interfaces` field in [MANIFEST.md](MANIFEST.md)).
+
+```python
+from picard.plugin3.api import Interface
+
+
+def enable(api):
+    if api.interface == Interface.QT_GUI:
+        # Only the Qt GUI has a main window
+        api.tagger.window.statusBar().showMessage('Plugin enabled')
+```
+
+The registrations that only make sense in a GUI are ignored (and logged at debug level)
+when the interface has no GUI, so a plugin supporting both `'qt-gui'` and `'headless'`
+can call them unconditionally:
+`register_album_action`, `register_cluster_action`, `register_clusterlist_action`,
+`register_track_action`, `register_file_action`, `register_tools_menu_action`,
+`register_metadata_tag_action` and `register_options_page`.
+
+---
+
 ### `api_version: str`
 
 Newest plugin API version supported by this Picard.
@@ -1102,11 +1133,17 @@ Called when an album is removed.
 
 ### Script Functions
 
-#### `register_script_function(function, name=None, eval_args=True, check_argcount=True, documentation=None)`
+#### `register_script_function(function, name=None, eval_args=True, check_argcount=True, documentation=None, signature=None, examples=(), category=ScriptFunctionCategory.MISCELLANEOUS)`
 
 Register a custom tagger script function.
 
 ```python
+from picard.plugin3.api import (
+    ScriptExample,
+    ScriptFunctionCategory,
+)
+
+
 def my_script_func(parser, arg1, arg2):
     """Custom script function."""
     return f"{arg1}-{arg2}"
@@ -1118,6 +1155,8 @@ def enable(api):
         name="my_func",  # Optional: defaults to function name
         documentation="Combines two arguments with a dash",
         signature="$my_func(arg1,arg2)",
+        examples=(ScriptExample("$my_func(a,b)", result="a-b"),),
+        category=ScriptFunctionCategory.TEXT,
     )
 ```
 
@@ -1129,6 +1168,18 @@ def enable(api):
 - `eval_args`: Whether to evaluate arguments (default: True)
 - `check_argcount`: Whether to check argument count (default: True)
 - `documentation`: Help text for the function
+- `signature`: Signature shown in the documentation (e.g. `$my_func(arg1,arg2)`)
+- `examples`: Optional sequence of `ScriptExample(script, *, result=None, description=None)`,
+  imported from `picard.plugin3.api`, shown after the documentation:
+  - `script`: the example script. Several lines are joined (without separator) before evaluation.
+  - `result`: the expected output of the script, shown after it. Use `None` to show no result.
+  - `description`: optional text shown before the example.
+
+  `script` and `result` are never translated. `description` is shown as is: pass it already translated,
+  for example with `api.tr()`.
+- `category`: `ScriptFunctionCategory` (imported from `picard.plugin3.api`) used to group the documentation:
+  `ASSIGNMENT`, `TEXT`, `MULTI_VALUE`, `MATHEMATICAL`, `CONDITIONAL`, `INFORMATION`, `LOOP` or `MISCELLANEOUS`
+  (default).
 
 ---
 

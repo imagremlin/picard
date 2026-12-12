@@ -501,6 +501,21 @@ class TestPicardConfigUpgrades(TestPicardConfigCommon):
         self.assertEqual('/home/test', self.config.persist['current_directory'])
         self.assertNotIn('persist/some_unknown_key', self.config.allKeys())
 
+    def test_migrate_current_directory_to_dialog_history(self):
+        Option('persist', 'file_dialog_directories', {})
+        self.config.persist['current_directory'] = '/home/test'
+        self.config.persist['file_dialog_directories'] = {'add_files': '/already/set', 'other': '/x'}
+        hooks.migrate_current_directory_to_dialog_history(self.config)
+        self.assertEqual(
+            {'add_files': '/already/set', 'add_directory': '/home/test', 'other': '/x'},
+            self.config.persist['file_dialog_directories'],
+        )
+
+    def test_migrate_current_directory_to_dialog_history_empty(self):
+        Option('persist', 'file_dialog_directories', {})
+        hooks.migrate_current_directory_to_dialog_history(self.config)
+        self.assertEqual({}, self.config.persist['file_dialog_directories'])
+
     def test_reset_options_dialog_splitters(self):
         Option('persist', 'splitters_OptionsDialog', b'')
         self.config.persist['splitters_OptionsDialog'] = b'state'
@@ -916,6 +931,79 @@ class TestPicardConfigUpgrades(TestPicardConfigCommon):
             (15, 's16', True, '$copymerge(lyrics::foo,comment::lyrics)'),
         ]
         self.assertEqual(expected_settings, settings['list_of_scripts'])
+
+    def test_migrate_hidden_message_boxes(self):
+        BoolOption('setting', 'show_new_user_dialog', True)
+        BoolOption('setting', 'file_save_warning', True)
+        BoolOption('persist', 'show_plugin_install_warning', True)
+        ListOption('persist', 'hidden_message_boxes', [])
+
+        self.config.setting['show_new_user_dialog'] = False
+        self.config.setting['file_save_warning'] = True
+        self.config.persist['show_plugin_install_warning'] = False
+
+        hooks.migrate_hidden_message_boxes(self.config)
+
+        self.assertEqual(['new_user', 'plugin_install_warning'], self.config.persist['hidden_message_boxes'])
+        self.assertNotIn('show_new_user_dialog', self.config.setting)
+        self.assertNotIn('file_save_warning', self.config.setting)
+        self.assertNotIn('show_plugin_install_warning', self.config.persist)
+
+    def test_migrate_hidden_message_boxes_defaults(self):
+        ListOption('persist', 'hidden_message_boxes', [])
+
+        hooks.migrate_hidden_message_boxes(self.config)
+
+        self.assertEqual([], self.config.persist['hidden_message_boxes'])
+
+    def test_remove_message_box_settings(self):
+        BoolOption('setting', 'show_new_user_dialog', True)
+        BoolOption('setting', 'file_save_warning', True)
+        self.config.setting['show_new_user_dialog'] = False
+        self.config.setting['file_save_warning'] = False
+
+        hooks.remove_message_box_settings(self.config.setting)
+
+        self.assertNotIn('show_new_user_dialog', self.config.setting)
+        self.assertNotIn('file_save_warning', self.config.setting)
+
+    def test_remove_message_box_settings_dict(self):
+        settings = {'show_new_user_dialog': False, 'file_save_warning': False, 'other': 1}
+        hooks.remove_message_box_settings(settings)
+        self.assertEqual({'other': 1}, settings)
+
+    def test_migrate_quit_confirmation_disabled(self):
+        BoolOption('setting', 'quit_confirmation', True)
+        ListOption('persist', 'hidden_message_boxes', [])
+        self.config.setting['quit_confirmation'] = False
+        self.config.persist['hidden_message_boxes'] = ['new_user']
+
+        hooks.migrate_quit_confirmation(self.config)
+
+        self.assertEqual(['new_user', 'quit_confirmation'], self.config.persist['hidden_message_boxes'])
+        self.assertNotIn('quit_confirmation', self.config.setting)
+
+    def test_migrate_quit_confirmation_enabled(self):
+        BoolOption('setting', 'quit_confirmation', True)
+        ListOption('persist', 'hidden_message_boxes', [])
+        self.config.setting['quit_confirmation'] = True
+
+        hooks.migrate_quit_confirmation(self.config)
+
+        self.assertEqual([], self.config.persist['hidden_message_boxes'])
+        self.assertNotIn('quit_confirmation', self.config.setting)
+
+    def test_migrate_quit_confirmation_defaults(self):
+        ListOption('persist', 'hidden_message_boxes', [])
+
+        hooks.migrate_quit_confirmation(self.config)
+
+        self.assertEqual([], self.config.persist['hidden_message_boxes'])
+
+    def test_remove_quit_confirmation_setting(self):
+        settings = {'quit_confirmation': False, 'other': 1}
+        hooks.remove_quit_confirmation_setting(settings)
+        self.assertEqual({'other': 1}, settings)
 
 
 class TestRunConfigUpgradesInteractive(TestPicardConfigCommon):

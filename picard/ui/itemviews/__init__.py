@@ -164,6 +164,103 @@ def _refresh_item_colors_recursive(item):
         _refresh_item_colors_recursive(item.child(i))
 
 
+def _cursor_candidates(view, limit=5):
+    """Return the objects whose rows may get the cursor once the selection is removed.
+
+    In order of preference:
+
+    1. The last selected object itself, if removing it does not remove its row
+       (not removable, a track, or a special cluster).
+    2. If the last selected row is the last child of its parent, the nearest
+       previous sibling that is not removed, or the parent if there is none.
+    3. Up to ``limit`` rows below the selection, the current row, then up to
+       ``limit`` rows above the selection.
+
+    Selected rows and their descendants are skipped in the rows below and above.
+    A few rows are kept in each direction because some may be removed too
+    (e.g. a cluster whose files were all removed).
+
+    The current row comes before the rows above: if it survives the removal
+    (e.g. a track whose files were removed) and nothing follows it, the cursor
+    stays on it, instead of bouncing between the last rows on repeated removals.
+
+    Objects are returned rather than rows because rows get reused: removing a
+    file from a track reassigns the remaining files to the existing child rows,
+    and a track with a single file displays it in the track row.
+    """
+    selected = {QtCore.QPersistentModelIndex(index) for index in view.selectedIndexes() if index.column() == 0}
+    if not selected:
+        return []
+
+    def is_removed(index):
+        while index.isValid():
+            if QtCore.QPersistentModelIndex(index) in selected:
+                return True
+            index = index.parent()
+        return False
+
+    def collect(index, move):
+        found = []
+        index = move(index)
+        while index.isValid() and len(found) < limit:
+            if not is_removed(index):
+                found.append(index)
+            index = move(index)
+        return found
+
+    def row_path(index):
+        # The model is in display order, so the path of row numbers from the
+        # root orders indexes as they are displayed.
+        path = []
+        while index.isValid():
+            path.append(index.row())
+            index = index.parent()
+        return path[::-1]
+
+    def is_candidate_obj(item):
+        return isinstance(item, TreeItem) and item.obj is not None
+
+    indexes = sorted((QtCore.QModelIndex(i) for i in selected), key=row_path)
+    # indexBelow() / indexAbove() follow the displayed rows, skipping collapsed and hidden ones
+    last = indexes[-1]
+    below = collect(last, view.indexBelow)
+    above = collect(indexes[0], view.indexAbove)
+    candidates = []
+
+    last_item = view.itemFromIndex(last)
+
+    # For not-removable items keep the item selected
+    if is_candidate_obj(last_item):
+        obj = last_item.obj
+        if not obj.can_remove or isinstance(obj, Track) or (isinstance(obj, Cluster) and obj.special):
+            candidates.append(obj)
+
+    # For child items, select a close sibling or the parent
+    parent = last_item.parent() if last_item is not None else None
+    if parent is not None:
+        if is_candidate_obj(parent):
+            child_index = parent.indexOfChild(last_item)
+            # Is this the last child item?
+            if child_index + 1 == parent.childCount():
+                # Select the nearest previous sibling that is not removed
+                for i in range(child_index - 1, -1, -1):
+                    sibling = parent.child(i)
+                    if is_candidate_obj(sibling) and not is_removed(view.indexFromItem(sibling)):
+                        candidates.append(sibling.obj)
+                        break
+                # If there is none, select the parent
+                else:
+                    candidates.append(parent.obj)
+
+    # Otherwise select the item after the last one
+    for index in below + [view.currentIndex()] + above:
+        item = view.itemFromIndex(index)
+        if is_candidate_obj(item):
+            candidates.append(item.obj)
+
+    return candidates
+
+
 class MainPanel(QtWidgets.QSplitter):
     def __init__(self, window, parent=None):
         super().__init__(parent=parent)
@@ -177,6 +274,7 @@ class MainPanel(QtWidgets.QSplitter):
         ]
         self._selected_view = self._views[0]
         self._ignore_selection_changes = False
+        self._selection_items_changed = False
         self._sort_enabled = None  # None at start, bool once set_sorting is called
 
         # Create a layout for each view to include the filter box
@@ -306,33 +404,68 @@ class MainPanel(QtWidgets.QSplitter):
                 self.window.update_selection([item.obj for item in view.selectedItems()])
 
     def update_current_view(self):
+        self._selection_items_changed = False
         self._update_selection(self._selected_view)
 
-    def remove(self, objects):
+    def selected_item_updated(self):
+        """Called when a selected tree item was updated.
+
+        The selection is rebuilt from the view so it references the items'
+        current objects (PICARD-3325). Rebuilding walks the whole selection,
+        so while selection changes are ignored it is only marked as needed
+        and done once when they resume (PICARD-3504), see
+        resume_selection_changes().
+        """
+        if self.window.ignore_selection_changes:
+            self._selection_items_changed = True
+        else:
+            self.update_current_view()
+
+    def resume_selection_changes(self):
+        """Rebuild the selection once if selected items were updated while
+        selection changes were ignored. Returns True if it did."""
+        if not self._selection_items_changed:
+            return False
+        self.update_current_view()
+        return True
+
+    def _remove_keeping_cursor(self, remove_func, objects):
+        """Call ``remove_func(objects)``, then move the cursor past the removed rows.
+
+        The cursor stays on items that remain (e.g. tracks or non-removable
+        items). Otherwise it goes to the row following the selection, or for the
+        last child of an item to the previous sibling or the parent. See
+        _cursor_candidates().
+        """
+        view = self._selected_view
+        candidates = _cursor_candidates(view)
+
         self._ignore_selection_changes = True
-        self.tagger.remove(objects)
+        remove_func(objects)
         self._ignore_selection_changes = False
 
-        view = self._selected_view
+        for obj in candidates:
+            item = obj.ui_item
+            try:
+                if item is not None and item.treeWidget() is view:
+                    view.setCurrentIndex(view.indexFromItem(item))
+                    return
+            except RuntimeError:
+                # The item was deleted along with the C++ object
+                pass
+
         index = view.currentIndex()
         if index.isValid():
             # select the current index
             view.setCurrentIndex(index)
         else:
             self.update_current_view()
+
+    def remove(self, objects):
+        self._remove_keeping_cursor(self.tagger.remove, objects)
 
     def trash_files(self, files):
-        self._ignore_selection_changes = True
-        self.tagger.trash_files(files)
-        self._ignore_selection_changes = False
-
-        view = self._selected_view
-        index = view.currentIndex()
-        if index.isValid():
-            # select the current index
-            view.setCurrentIndex(index)
-        else:
-            self.update_current_view()
+        self._remove_keeping_cursor(self.tagger.trash_files, files)
 
     def set_sorting(self, sort=True):
         if sort != self._sort_enabled:
@@ -468,7 +601,7 @@ class TreeItem(QtWidgets.QTreeWidgetItem):
 
     @obj.setter
     def obj(self, obj):
-        if self._obj:
+        if self._obj is not None and self._obj.ui_item == self:
             self._obj.ui_item = None
         self._obj = obj
         if obj is not None:
@@ -580,7 +713,7 @@ class ClusterItem(TreeItem):
         if self.obj.special and album and album.loaded:
             album.ui_item.update(update_tracks=False)
         if update_selection and self.isSelected():
-            TreeItem.window.panel.update_current_view()
+            TreeItem.window.panel.selected_item_updated()
 
     def add_file(self, file):
         self.add_files([file])
@@ -676,7 +809,7 @@ class AlbumItem(TreeItem):
 
         self.update_colums_text()
         if selection_changed and update_selection:
-            TreeItem.window.panel.update_current_view()
+            TreeItem.window.panel.selected_item_updated()
         # Workaround for PICARD-1446: Expand/collapse indicator for the release
         # is briefly missing on Windows
         self.emitDataChanged()
@@ -730,7 +863,7 @@ class TrackItem(TreeItem):
                 newnum = track.num_linked_files
                 if oldnum > newnum:  # remove old items
                     for _i in range(oldnum - newnum):
-                        self.takeChild(newnum - 1).obj = None
+                        self.takeChild(newnum).obj = None
                     oldnum = newnum
                 for i in range(oldnum):  # update existing items
                     item = self.child(i)
@@ -746,6 +879,7 @@ class TrackItem(TreeItem):
                     # column set, not the detached file-view fallback (PICARD-3515).
                     for item in items:
                         item.update(update_track=False, update_selection=update_selection)
+
             self.setExpanded(True)
         if track.errors:
             self.setIcon(self.columns.status_icon_column, TrackItem.icon_error)
@@ -758,7 +892,7 @@ class TrackItem(TreeItem):
         color, bgcolor = self._item_colors()
         self.update_colums_text(color=color, bgcolor=bgcolor)
         if update_selection and self.isSelected():
-            TreeItem.window.panel.update_current_view()
+            TreeItem.window.panel.selected_item_updated()
         if update_album:
             self.parent().update(update_tracks=False, update_selection=update_selection)
 
@@ -798,7 +932,7 @@ class FileItem(TreeItem):
         color, bgcolor = self._item_colors()
         self.update_colums_text(color=color, bgcolor=bgcolor)
         if update_selection and self.isSelected():
-            TreeItem.window.panel.update_current_view()
+            TreeItem.window.panel.selected_item_updated()
         parent = self.parent()
         if isinstance(parent, TrackItem) and update_track:
             parent.update(update_files=False, update_selection=update_selection)
@@ -831,7 +965,18 @@ class FileItem(TreeItem):
         elif isinstance(file.parent_item, Track):
             if file.state == File.State.NORMAL:
                 icon = FileItem.icon_saved
-                tooltip = _("Track saved")
+                if file.similarity < 1.0:
+                    # Nothing to write, but the match is doubtful (PICARD-3603).
+                    # The row background shows the match level.
+                    match = _(FileItem.match_icons_info[similarity_to_level(file.similarity)])
+                    if file.length_mismatch:
+                        tooltip = _("%(match)s: track saved, but the file length differs from MusicBrainz") % {
+                            'match': match,
+                        }
+                    else:
+                        tooltip = _("%(match)s: track saved") % {'match': match}
+                else:
+                    tooltip = _("Track saved")
             elif file.state == File.State.PENDING:
                 level = similarity_to_level(file.similarity)
                 icon = match_pending_icons[level]

@@ -91,6 +91,8 @@ from picard.extension_points.plugin_tools_menu import (
     ext_point_plugin_tools_items,
     signaler,
 )
+from picard.external_services.metabrainz import METABRAINZ_PROVIDER
+from picard.external_services.oauth_provider import OAuthProvider
 from picard.file import File
 from picard.i18n import (
     N_,
@@ -176,6 +178,7 @@ from picard.ui.passworddialog import (
     ProxyDialog,
 )
 from picard.ui.player import NowPlayingService
+from picard.ui.quitconfirmationdialog import QuitConfirmationDialog
 from picard.ui.savewarningdialog import SaveWarningDialog
 from picard.ui.scripteditor import ScriptEditorDialog
 from picard.ui.scripteditor.examples import ScriptEditorExamples
@@ -200,6 +203,17 @@ from picard.ui.util import (
     show_session_not_found_dialog,
 )
 from picard.ui.widgets.checkboxmenuitem import create_checkable_menu_item
+
+
+def _add_dialog_directories() -> tuple[str, str]:
+    """Return the `directory` and `default_directory` of the Add Files and Add Folder dialogs.
+
+    A fixed starting directory, if enabled, wins over the remembered directory.
+    Otherwise the remembered directory is used, or the home directory.
+    """
+    starting_directory = find_starting_directory()
+    fixed = get_config().setting['starting_directory']
+    return (starting_directory if fixed else ''), starting_directory
 
 
 SuspendWhileLoadingFuncs = namedtuple('SuspendWhileLoadingFuncs', ('on_enter', 'on_exit'))
@@ -255,7 +269,7 @@ class MainWindow(QtWidgets.QMainWindow, PreserveGeometry):
         self.tagger = tagger_instance()
         self._is_wayland = self.tagger.is_wayland
         self.selected_objects = []
-        self.ignore_selection_changes = IgnoreUpdatesContext(on_exit=self.update_selection)
+        self.ignore_selection_changes = IgnoreUpdatesContext(on_exit=self._selection_changes_resumed)
 
         self._suspend_while_loading_funcs = []
         self.suspend_while_loading = IgnoreUpdatesContext(
@@ -527,8 +541,7 @@ class MainWindow(QtWidgets.QMainWindow, PreserveGeometry):
         super().showEvent(event)
 
     def closeEvent(self, event):
-        config = get_config()
-        if config.setting['quit_confirmation'] and not self.show_quit_confirmation():
+        if not self.show_quit_confirmation():
             event.ignore()
             return
         if self.player:
@@ -557,30 +570,13 @@ class MainWindow(QtWidgets.QMainWindow, PreserveGeometry):
         if self.tagger.stopping:
             return True
 
+        if QuitConfirmationDialog.is_hidden():
+            return True
+
         unsaved_files = sum(a.get_num_unsaved_files() for a in self.tagger.albums.values())
-        QMessageBox = QtWidgets.QMessageBox
-
         if unsaved_files > 0:
-            msg = QMessageBox(self)
-            msg.setIcon(QMessageBox.Icon.Question)
-            msg.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
-            msg.setWindowTitle(_("Unsaved Changes"))
-            msg.setText(_("Are you sure you want to quit Picard?"))
-            txt = (
-                ngettext(
-                    "There is %d unsaved file. Closing Picard will lose all unsaved changes.",
-                    "There are %d unsaved files. Closing Picard will lose all unsaved changes.",
-                    unsaved_files,
-                )
-                % unsaved_files
-            )
-            msg.setInformativeText(txt)
-            cancel = msg.addButton(QMessageBox.StandardButton.Cancel)
-            msg.setDefaultButton(cancel)
-            msg.addButton(_("&Quit Picard"), QMessageBox.ButtonRole.YesRole)
-            ret = msg.exec()
-
-            if ret == QMessageBox.StandardButton.Cancel:
+            dialog = QuitConfirmationDialog(self, unsaved_files)
+            if dialog.exec() == QtWidgets.QMessageBox.StandardButton.Cancel:
                 return False
 
         return True
@@ -1348,7 +1344,6 @@ class MainWindow(QtWidgets.QMainWindow, PreserveGeometry):
 
     def add_files(self):
         """Add files to the tagger."""
-        current_directory = find_starting_directory()
         formats = []
         extensions = []
         for exts, name in self.tagger.format_registry.supported_formats():
@@ -1368,40 +1363,43 @@ class MainWindow(QtWidgets.QMainWindow, PreserveGeometry):
         extensions.sort()
         formats.insert(0, _("All supported formats") + " (%s)" % " ".join(extensions))
         formats.insert(1, _("All files") + " (*)")
+        directory, default_directory = _add_dialog_directories()
         files, _filter = FileDialog.getOpenFileNames(
             parent=self,
-            directory=current_directory,
+            directory=directory,
             filter=";;".join(formats),
+            history_key='add_files',
+            default_directory=default_directory,
         )
         if files:
-            config = get_config()
-            config.persist['current_directory'] = os.path.dirname(files[0])
             self.tagger.add_files(files)
             self.tutorial.show('add_files')
 
     def add_directory(self):
         """Add directory to the tagger."""
-        current_directory = find_starting_directory()
-
         dir_list = []
         config = get_config()
+        start_directory, default_directory = _add_dialog_directories()
         if not config.setting['allow_multi_dirs_selection']:
             directory = FileDialog.getExistingDirectory(
                 parent=self,
-                directory=current_directory,
+                directory=start_directory,
+                history_key='add_directory',
+                default_directory=default_directory,
             )
             if directory:
                 dir_list.append(directory)
         else:
             dir_list = FileDialog.getMultipleDirectories(
                 parent=self,
-                directory=current_directory,
+                directory=start_directory,
+                history_key='add_directory',
+                default_directory=default_directory,
             )
 
         dir_count = len(dir_list)
         if dir_count:
             parent = os.path.dirname(dir_list[0]) if dir_count > 1 else dir_list[0]
-            config.persist['current_directory'] = parent
             if dir_count > 1:
                 self.set_statusbar_message(
                     N_('Adding multiple directories from "%(directory)s" …'),
@@ -1505,14 +1503,11 @@ class MainWindow(QtWidgets.QMainWindow, PreserveGeometry):
     def save(self):
         """Tell the tagger to save the selected objects."""
         self.tutorial.show('save')
-        config = get_config()
-        if config.setting['file_save_warning']:
-            count = len(list(iter_files_from_objects(self.selected_objects)))
-            msg = SaveWarningDialog(self, count)
-            proceed_with_save, disable_warning = msg.show()
-            config.setting['file_save_warning'] = not disable_warning
-        else:
+        if SaveWarningDialog.is_hidden():
             proceed_with_save = True
+        else:
+            count = len(list(iter_files_from_objects(self.selected_objects)))
+            proceed_with_save = SaveWarningDialog(self, count).exec() == QtWidgets.QMessageBox.StandardButton.Ok
         if proceed_with_save:
             self.tagger.save(self.selected_objects)
 
@@ -1705,6 +1700,7 @@ class MainWindow(QtWidgets.QMainWindow, PreserveGeometry):
             return
         # Clear current state
         self.tagger.clear_session()
+        self.update_selection([])
         # Reset last_session_path so subsequent saves prompt for a new path
         config = get_config()
         config.persist['last_session_path'] = ''
@@ -1997,14 +1993,23 @@ class MainWindow(QtWidgets.QMainWindow, PreserveGeometry):
         if self.action_map[action_id]:
             self.action_map[action_id].setEnabled(bool(enabled))
 
-    def update_selection(self, objects=None, new_selection=True, drop_album_caches=False):
-        if self.ignore_selection_changes:
-            return
+    def _selection_changes_resumed(self):
+        # Selected items updated while selection changes were ignored only
+        # marked the selection for a rebuild (PICARD-3504), do it now. That
+        # also updates the selection, otherwise update it as before.
+        if self.ignore_selection_changes or not self.panel.resume_selection_changes():
+            self.update_selection()
 
+    def update_selection(self, objects=None, new_selection=True, drop_album_caches=False):
+        # Always update the selected objects, even if selection changes are currently ignored.
+        # This ensures the proper objects are processed once ignore_selection_changes suspends.
         if objects is not None:
             self.selected_objects = objects
         else:
             objects = self.selected_objects
+
+        if self.ignore_selection_changes:
+            return
 
         self._update_actions()
 
@@ -2137,7 +2142,13 @@ class MainWindow(QtWidgets.QMainWindow, PreserveGeometry):
         dialog = PasswordDialog(authenticator, reply, parent=self)
         dialog.exec()
 
-    def _show_authorization_dialog(self):
+    def _show_authorization_dialog(self, provider: OAuthProvider):
+        if provider is not METABRAINZ_PROVIDER:
+            # The login of this provider is not offered by the GUI (yet): the
+            # requests that wait for it go on without it, as when it is declined.
+            log.warning("Login on %s required, but not available: going on without it", provider.name)
+            self.tagger.webservice.discard_authorized_requests(provider)
+            return
         config = get_config()
         features = []
         if config.setting['enable_ratings']:
@@ -2173,7 +2184,7 @@ class MainWindow(QtWidgets.QMainWindow, PreserveGeometry):
                 N_("MusicBrainz authentication declined"),
                 echo=log.info,
             )
-            self.tagger.webservice.discard_authorized_requests()
+            self.tagger.webservice.discard_authorized_requests(METABRAINZ_PROVIDER)
 
     def _on_mb_login_finished(self, successful, error_msg):
         if successful:
@@ -2181,14 +2192,14 @@ class MainWindow(QtWidgets.QMainWindow, PreserveGeometry):
                 N_("Successfully authenticated with MusicBrainz"),
                 echo=log.info,
             )
-            self.tagger.webservice.retry_authorized_requests()
+            self.tagger.webservice.retry_authorized_requests(METABRAINZ_PROVIDER)
         else:
             self.set_statusbar_message(
                 N_("MusicBrainz authentication failed: %(error)s"),
                 {'error': error_msg},
                 echo=log.warning,
             )
-            self.tagger.webservice.discard_authorized_requests()
+            self.tagger.webservice.discard_authorized_requests(METABRAINZ_PROVIDER)
             QtWidgets.QMessageBox.critical(
                 self,
                 _("Authentication failed"),
@@ -2539,8 +2550,7 @@ class MainWindow(QtWidgets.QMainWindow, PreserveGeometry):
             load_user_collections()
 
     def show_startup_dialogs(self):
-        config = get_config()
-        self.show_new_user_dialog(config)
+        self.show_new_user_dialog()
         self.show_setup_wizard()
         self.tutorial.show('overview')
 
@@ -2549,10 +2559,9 @@ class MainWindow(QtWidgets.QMainWindow, PreserveGeometry):
             wizard = SetupWizard(self)
             wizard.exec()
 
-    def show_new_user_dialog(self, config):
-        if config.setting['show_new_user_dialog']:
-            msg = NewUserDialog(self)
-            config.setting['show_new_user_dialog'] = msg.show()
+    def show_new_user_dialog(self):
+        if not NewUserDialog.is_hidden():
+            NewUserDialog(self).exec()
 
     def show_plugins_options_page(self):
         self.show_options(page='plugins')

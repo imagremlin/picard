@@ -566,6 +566,45 @@ picard -e "PLUGIN_ENABLE listenbrainz"
 
 ---
 
+### Q25: How do plugins opt in to run without the Qt GUI (headless mode)?
+
+**Question:** `picard-cli shell` runs Picard without a GUI. Plugins were all written for the Qt GUI, and
+Picard cannot tell which ones work without it. How can a plugin say it does, in a way that also works
+for other interfaces later (e.g. a web interface)?
+
+**Decision:** an optional `interfaces` list in `MANIFEST.toml`, e.g. `interfaces = ["qt-gui", "headless"]`
+
+**Rationale:**
+- Explicit opt-in: all existing plugins assume the Qt GUI, so a plugin not declaring anything
+  means `["qt-gui"]` (nothing changes for the GUI) and is not loaded headless
+- Declared in the manifest, the only thing every installation source has in common (the registry is
+  just a list of known plugins)
+- A list of interface names, not a boolean: a new interface is a new name. An unknown name only gives a warning
+- New plugins (templates, `plugins init`, migration tool) declare it explicitly. It may become required later
+- Plugins not matching the running interface are not loaded, but are still listed, and their
+  enabled state is not changed (it is shared by all the interfaces)
+- The registrations that only make sense in a GUI (actions, options page) are ignored when the interface has
+  no GUI, so supporting both interfaces needs no special code
+- `api.interface` gives the running interface to plugins that need it
+- Both are part of plugin API 3.1. An older Picard ignores the field and loads every plugin in its GUI;
+  a plugin that must not run there, or uses `api.interface`, declares `api = ["3.1"]`, which an older
+  Picard refuses
+- Plugins are loaded by the shell once, before the first command, and `--no-plugins` loads none
+
+**Alternatives considered:**
+- A `headless = true` boolean: needs a new flag for each new interface
+- Capabilities the plugin requires (`requires = ["qt"]`): "nothing declared" would mean "works everywhere",
+  wrong for all existing plugins
+- Detecting GUI use by scanning the plugin code: not reliable
+- A user override to load a plugin not declaring the interface anyway: not needed for now (the plugin
+  author, or the user editing the manifest, decides); can be added later without breaking anything
+- Loading plugins lazily when the shell first needs one: plugins can extend too many places
+  (formats, processors, script functions, cover art providers), there is no reliable trigger
+
+**Status:** CLOSED
+
+---
+
 ## Questions for Future Consideration
 
 ### Plugin Marketplace
@@ -666,6 +705,44 @@ picard -e "PLUGIN_ENABLE listenbrainz"
 - Report slow plugins
 - Help developers optimize
 - Could be part of developer tools
+
+### Plugin File Dialogs
+
+Picard's `FileDialog` can remember the last directory used, per dialog. Picard core
+identifies dialogs with string keys and stores the directories in
+the `file_dialog_directories` persist option. Plugins do not have access to this
+through `PluginApi` yet, and they must not pass their own keys to `FileDialog`: a key
+could collide with a core key and overwrite its history.
+
+**Possible future API (not implemented, optional):**
+
+- Add thin methods to `PluginApi`, for example `get_open_file_name()`,
+  `get_open_file_names()`, `get_save_file_name()` and `get_existing_directory()`.
+- Each takes an optional `name` (e.g. `"export"`) so a plugin can keep separate
+  histories for its own dialogs. Plugins never pass a `history_key`.
+- Remember directories in `api.plugin_persist` (`plugin_persist.<uuid>`), which is
+  already documented for "last-used directory paths". The history is then private to
+  the plugin, cannot collide with core or other plugins, and is removed with the plugin.
+- Implementation: pass a `DirectoryHistory` backed by `plugin_persist` as the `history`
+  argument of `FileDialog` (see `picard/ui/util.py`). `FileDialog` itself stays unaware
+  of plugins.
+- Expose only the static helpers at first. The `FileDialog` class (multi-directory
+  selection, custom filters) can follow if plugin authors need it.
+
+**Rejected alternatives:**
+
+- Detecting a plugin caller inside `FileDialog` by inspecting the call stack: fragile,
+  hidden behavior, easy to bypass, and the entries would still end up in the core option.
+- Prefixing keys with the plugin ID inside the core option: avoids collisions but the
+  entries outlive the plugin.
+
+**Open points:**
+
+- Whether adding methods requires a new plugin API version, or can be added to the
+  current one.
+- Documenting the new methods in [API.md](API.md), with an example.
+
+**Status:** OPEN - Not planned
 
 ---
 

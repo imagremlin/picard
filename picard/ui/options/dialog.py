@@ -90,6 +90,7 @@ from picard.ui.options import (  # noqa: F401 # pylint: disable=unused-import
     interface,
     interface_colors,
     interface_cover_art_box,
+    interface_hints,
     interface_quick_menu,
     interface_toolbar,
     interface_top_tags,
@@ -1063,7 +1064,7 @@ class AttachedProfilesDialog(PicardDialog):
         self.ui.buttonBox.rejected.connect(self.close_window)
         self.ui.splitter.setStretchFactor(1, 1)
 
-        self.setWindowTitle(_("Profiles Attached to Options in %s Section") % self.option_group['title'])
+        self.setWindowTitle(_("Enabled Profiles and Options in %s Section") % self.option_group['title'])
 
         # Only show enabled profiles
         self._enabled_profiles = [p for p in self.profile_page._clean_and_get_all_profiles() if p['enabled']]
